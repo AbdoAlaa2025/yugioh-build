@@ -1,0 +1,79 @@
+name: build the game apk
+
+# This repository holds no source code. The runner pulls the private project,
+# builds it, and prints the checks that decide whether the apk installs and
+# runs. The source and the art stay in the private repository.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * *'
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: pull the private project
+        run: |
+          set -e
+          git clone --depth 1 "https://x-access-token:${{ secrets.BUILD_PAT }}@github.com/AbdoAlaa2025/yugioh-game.git" game
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: sdk packages
+        run: sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.1.0"
+
+      - name: godot 4.8 and its export templates
+        run: |
+          set -e
+          cd game
+          curl -sSL -o /tmp/godot.zip https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_linux.x86_64.zip
+          unzip -q /tmp/godot.zip -d /tmp/gd
+          mv /tmp/gd/Godot_v4.8-stable_linux.x86_64 /tmp/godot
+          chmod +x /tmp/godot
+          curl -sSL -o /tmp/templates.tpz https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_export_templates.tpz
+          mkdir -p ~/.local/share/godot/export_templates
+          unzip -q /tmp/templates.tpz -d /tmp/tpl
+          mv /tmp/tpl/templates ~/.local/share/godot/export_templates/4.8.stable
+
+      - name: debug keystore and editor settings
+        run: |
+          set -e
+          keytool -genkeypair -v -keystore "$HOME/debug.keystore" -storepass android \
+            -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+          mkdir -p ~/.config/godot
+          printf '[gd_resource type="EditorSettings" format=3]\n\n[resource]\nexport/android/android_sdk_path = "%s"\nexport/android/java_sdk_path = "%s"\nexport/android/debug_keystore = "%s/debug.keystore"\nexport/android/debug_keystore_user = "androiddebugkey"\nexport/android/debug_keystore_pass = "android"\n' "$ANDROID_SDK_ROOT" "$JAVA_HOME" "$HOME" > ~/.config/godot/editor_settings-4.8.tres
+
+      - name: export
+        run: |
+          set -e
+          cd game
+          /tmp/godot --headless --path . --import || true
+          /tmp/godot --headless --path . --export-debug "Android" "$GITHUB_WORKSPACE/yg-debug.apk"
+          ls -la "$GITHUB_WORKSPACE/yg-debug.apk"
+
+      - name: the checks that decide if it installs and runs
+        run: |
+          set -e
+          APK="$GITHUB_WORKSPACE/yg-debug.apk"
+          AAPT2="$ANDROID_SDK_ROOT/build-tools/36.1.0/aapt2"
+          echo "===== package, providers, native lib setting ====="
+          "$AAPT2" dump xmltree --file AndroidManifest.xml "$APK" | grep -iE "package=|authorities|extractNativeLibs|REQUEST_INSTALL" || true
+          echo "===== native libraries: stored or compressed ====="
+          unzip -v "$APK" 'lib/*' | head -20
+          echo "===== the install plugin must be inside ====="
+          unzip -l "$APK" | grep -iE "updateinstaller|classes.dex" | head -10
+          echo "===== size and hash ====="
+          stat -c '%s bytes' "$APK"
+          sha256sum "$APK"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yg-debug-apk
+          path: yg-debug.apk
