@@ -3,15 +3,17 @@ name: release apk
 # The release build does not fit on the small box the agent runs on: gradle's
 # daemon is killed part-way through every time. A public runner has the memory.
 #
-# Needs three repository secrets, set by the owner:
-#   KEYSTORE_BASE64    base64 of yugioh-release.jks (one line)
-#   KEYSTORE_PASSWORD  the store password
-#   KEY_ALIAS          yugioh-release
+# The signing key is not a secret here: it lives in the private source
+# repository (signing/), which this job already clones, and a copy of it is
+# kept encrypted in the owner's Drive. This repository is public, so nothing
+# from signing/ may ever be committed here.
 #
-# Without them the job stops at the first step with a clear message; it never
+# The job stops before building if the key is not where it should be; it never
 # signs with a throwaway key.
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 jobs:
@@ -19,16 +21,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - name: the signing key must exist before anything is built
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-        run: |
-          set -e
-          if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "KEYSTORE_BASE64 is not set. Add KEYSTORE_BASE64, KEYSTORE_PASSWORD and KEY_ALIAS to this repository's secrets."
-            exit 1
-          fi
-
       - name: pull the private project
         run: |
           set -e
@@ -56,31 +48,23 @@ jobs:
           unzip -q /tmp/templates.tpz -d /tmp/tpl
           mv /tmp/tpl/templates ~/.local/share/godot/export_templates/4.8.stable
 
-      - name: the release keystore, and godot's editor settings
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+      - name: the release keystore
         run: |
           set -e
-          echo "$KEYSTORE_BASE64" | base64 -d > "$HOME/release.jks"
-          keytool -list -keystore "$HOME/release.jks" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" > /dev/null
-          echo "keystore opens and holds the alias"
+          if [ ! -f game/signing/yugioh-release.jks.b64 ]; then
+            echo "game/signing/yugioh-release.jks.b64 is missing: the private repository must carry the release key."
+            exit 1
+          fi
+          base64 -d game/signing/yugioh-release.jks.b64 > "$HOME/release.jks"
+          ALIAS=$(sed -n 's/^keyAlias=//p' game/signing/keystore.properties)
+          PASS=$(sed -n 's/^storePassword=//p' game/signing/keystore.properties)
+          echo "::add-mask::$PASS"
+          keytool -list -keystore "$HOME/release.jks" -storepass "$PASS" -alias "$ALIAS" > /dev/null
+          echo "the keystore opens and holds the alias $ALIAS"
+          printf 'ALIAS=%s\nPASS=%s\n' "$ALIAS" "$PASS" > "$HOME/ks.env"
           mkdir -p ~/.config/godot
-          printf '[gd_resource type="EditorSettings" format=3]\n\n[resource]\nexport/android/android_sdk_path = "%s"\nexport/android/java_sdk_path = "%s"\nexport/android/debug_keystore = "%s/release.jks"\nexport/android/debug_keystore_user = "%s"\nexport/android/debug_keystore_pass = "%s"\n' \
-            "$ANDROID_SDK_ROOT" "$JAVA_HOME" "$HOME" "$KEY_ALIAS" "$KEYSTORE_PASSWORD" > ~/.config/godot/editor_settings-4.8.tres
-          cd game
-          python3 - "$HOME/release.jks" "$KEY_ALIAS" "$KEYSTORE_PASSWORD" <<'PY'
-          import sys
-          ks, alias, pw = sys.argv[1], sys.argv[2], sys.argv[3]
-          p = 'export_presets.cfg'
-          s = open(p).read()
-          s = s.replace('keystore/release=""', f'keystore/release="{ks}"')
-          s = s.replace('keystore/release_user=""', f'keystore/release_user="{alias}"')
-          s = s.replace('keystore/release_password=""', f'keystore/release_password="{pw}"')
-          open(p, 'w').write(s)
-          PY
-          echo "export preset points at the release keystore"
+          printf '[gd_resource type="EditorSettings" format=3]\n\n[resource]\nexport/android/android_sdk_path = "%s"\nexport/android/java_sdk_path = "%s"\n' \
+            "$ANDROID_SDK_ROOT" "$JAVA_HOME" > ~/.config/godot/editor_settings-4.8.tres
 
       - name: build the release apk
         run: |
@@ -88,13 +72,21 @@ jobs:
           cd game
           ./scripts/android_build_prepare.sh
           /tmp/godot --headless --path . --import || true
-          /tmp/godot --headless --path . --export-release "Android" "$GITHUB_WORKSPACE/yugioh.apk"
+          /tmp/godot --headless --path . --export-release "Android" "$GITHUB_WORKSPACE/yugioh-unsigned.apk" || true
+          ls -l "$GITHUB_WORKSPACE"/yugioh-unsigned.apk
+          # godot's own keystore fields reject this password (it carries
+          # symbols), so the signature is applied here instead.
+          SIGNER="$ANDROID_SDK_ROOT/build-tools/36.1.0/apksigner"
+          ZIPALIGN="$ANDROID_SDK_ROOT/build-tools/36.1.0/zipalign"
+          . "$HOME/ks.env"
+          "$ZIPALIGN" -p -f 4 "$GITHUB_WORKSPACE/yugioh-unsigned.apk" "$GITHUB_WORKSPACE/yugioh-aligned.apk"
+          "$SIGNER" sign --ks "$HOME/release.jks" --ks-key-alias "$ALIAS" \
+            --ks-pass "pass:$PASS" --key-pass "pass:$PASS" \
+            --out "$GITHUB_WORKSPACE/yugioh.apk" "$GITHUB_WORKSPACE/yugioh-aligned.apk"
+          rm -f "$GITHUB_WORKSPACE/yugioh-unsigned.apk" "$GITHUB_WORKSPACE/yugioh-aligned.apk"
           ls -l "$GITHUB_WORKSPACE/yugioh.apk"
 
       - name: the apk must be signed with the release key
-        env:
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
           set -e
           APK="$GITHUB_WORKSPACE/yugioh.apk"
@@ -118,3 +110,22 @@ jobs:
           name: yugioh-release-apk
           path: ${{ github.workspace }}/yugioh.apk
           retention-days: 30
+
+      - name: publish it where the game looks for updates
+        env:
+          GH_TOKEN: ${{ secrets.BUILD_PAT }}
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE"
+          VERSION=$(sed -n 's/^version\/name="\(.*\)"/\1/p' game/export_presets.cfg)
+          echo "version: $VERSION"
+          cp yugioh.apk "yugioh-$VERSION.apk"
+          if gh release view "v$VERSION" --repo AbdoAlaa2025/yugioh-releases > /dev/null 2>&1; then
+            echo "release v$VERSION already exists; uploading the assets to it"
+            gh release upload "v$VERSION" "yugioh-$VERSION.apk" yugioh.apk --clobber --repo AbdoAlaa2025/yugioh-releases
+          else
+            gh release create "v$VERSION" "yugioh-$VERSION.apk" yugioh.apk \
+              --repo AbdoAlaa2025/yugioh-releases \
+              --title "يوغي يو $VERSION" \
+              --notes "بناء إصدار موقّع. التحديث من جوه اللعبة بيقرأ yugioh.apk."
+          fi
